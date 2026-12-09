@@ -2,8 +2,13 @@ package io.flutter.plugin.text;
 
 import static io.flutter.Build.API_LEVELS;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -12,11 +17,14 @@ import static org.mockito.Mockito.when;
 
 import android.annotation.TargetApi;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageItemInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import io.flutter.embedding.engine.dart.DartExecutor;
@@ -30,8 +38,11 @@ import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
@@ -263,6 +274,287 @@ public class ProcessTextPluginTest {
 
     // Success with the transformed text is expected.
     verify(result).success(processedText);
+  }
+
+  @Test
+  public void failedLaunchWithIllegalStateExceptionCompletesOnceAndIgnoresLateCancellation() {
+    TestFixture fixture = createChannelFixture("Action1");
+    AtomicReference<Integer> capturedRequestCode = new AtomicReference<>();
+    doAnswer(
+            invocation -> {
+              capturedRequestCode.set(invocation.getArgument(1));
+              throw new IllegalStateException("Activity launch failed");
+            })
+        .when(fixture.mockActivity)
+        .startActivityForResult(any(Intent.class), anyInt());
+
+    OneShotResult result = new OneShotResult();
+    ArrayList<Object> args = new ArrayList<>(Arrays.asList(fixture.actionId, "Flutter!", false));
+    fixture.processTextChannel.parsingMethodHandler.onMethodCall(
+        new MethodCall("ProcessText.processTextAction", args), result);
+    ShadowLooper.runUiThreadTasks();
+
+    assertNotNull(
+        "Expected Activity.startActivityForResult to be invoked", capturedRequestCode.get());
+    assertEquals("Failed launch should complete with exactly one error", 1, result.errorCount);
+    assertEquals("Failed launch should not report success", 0, result.successCount);
+    assertEquals("error", result.errorCode);
+    assertNotNull(result.errorMessage);
+    assertTrue(result.errorMessage.contains("Activity launch failed"));
+
+    // If Android subsequently delivers a late cancellation for the failed launch's requestCode,
+    // the plugin must ignore it rather than submitting a second reply to the one-shot Result.
+    boolean handled =
+        fixture.processTextPlugin.onActivityResult(
+            capturedRequestCode.get(), Activity.RESULT_CANCELED, null);
+    assertFalse("Late cancellation for a failed launch must be ignored", handled);
+    assertEquals(1, result.errorCount);
+    assertEquals(0, result.successCount);
+  }
+
+  @Test
+  public void failedLaunchWithActivityNotFoundExceptionCompletesOnceAndIgnoresLateCancellation() {
+    TestFixture fixture = createChannelFixture("Action1");
+    AtomicReference<Integer> capturedRequestCode = new AtomicReference<>();
+    doAnswer(
+            invocation -> {
+              capturedRequestCode.set(invocation.getArgument(1));
+              throw new ActivityNotFoundException("No Activity found to handle Intent");
+            })
+        .when(fixture.mockActivity)
+        .startActivityForResult(any(Intent.class), anyInt());
+
+    OneShotResult result = new OneShotResult();
+    ArrayList<Object> args = new ArrayList<>(Arrays.asList(fixture.actionId, "Flutter!", false));
+    fixture.processTextChannel.parsingMethodHandler.onMethodCall(
+        new MethodCall("ProcessText.processTextAction", args), result);
+    ShadowLooper.runUiThreadTasks();
+
+    assertNotNull(
+        "Expected Activity.startActivityForResult to be invoked", capturedRequestCode.get());
+    assertEquals("Failed launch should complete with exactly one error", 1, result.errorCount);
+    assertEquals("Failed launch should not report success", 0, result.successCount);
+    assertEquals("error", result.errorCode);
+    assertNotNull(result.errorMessage);
+    assertTrue(result.errorMessage.contains("No Activity found to handle Intent"));
+
+    boolean handled =
+        fixture.processTextPlugin.onActivityResult(
+            capturedRequestCode.get(), Activity.RESULT_CANCELED, null);
+    assertFalse("Late cancellation for a failed launch must be ignored", handled);
+    assertEquals(1, result.errorCount);
+    assertEquals(0, result.successCount);
+  }
+
+  @Test
+  public void failedLaunchWithNullExceptionMessageCompletesOnceAndIgnoresLateCancellation() {
+    TestFixture fixture = createChannelFixture("Action1");
+    AtomicReference<Integer> capturedRequestCode = new AtomicReference<>();
+    doAnswer(
+            invocation -> {
+              capturedRequestCode.set(invocation.getArgument(1));
+              throw new IllegalStateException();
+            })
+        .when(fixture.mockActivity)
+        .startActivityForResult(any(Intent.class), anyInt());
+
+    OneShotResult result = new OneShotResult();
+    ArrayList<Object> args = new ArrayList<>(Arrays.asList(fixture.actionId, "Flutter!", false));
+    fixture.processTextChannel.parsingMethodHandler.onMethodCall(
+        new MethodCall("ProcessText.processTextAction", args), result);
+    ShadowLooper.runUiThreadTasks();
+
+    assertNotNull(capturedRequestCode.get());
+    assertEquals(1, result.errorCount);
+    assertEquals(0, result.successCount);
+    assertEquals("error", result.errorCode);
+    assertNull(result.errorMessage);
+
+    boolean handled =
+        fixture.processTextPlugin.onActivityResult(
+            capturedRequestCode.get(), Activity.RESULT_CANCELED, null);
+    assertFalse("Late cancellation for a failed launch must be ignored", handled);
+    assertEquals(1, result.errorCount);
+    assertEquals(0, result.successCount);
+  }
+
+  @Test
+  public void failedLaunchAfterReentrantActivityResultDoesNotReplyTwice() {
+    TestFixture fixture = createChannelFixture("Action1");
+    AtomicReference<Integer> capturedRequestCode = new AtomicReference<>();
+    doAnswer(
+            invocation -> {
+              int requestCode = invocation.getArgument(1);
+              capturedRequestCode.set(requestCode);
+              fixture.processTextPlugin.onActivityResult(
+                  requestCode, Activity.RESULT_CANCELED, null);
+              throw new IllegalStateException("Post-result failure");
+            })
+        .when(fixture.mockActivity)
+        .startActivityForResult(any(Intent.class), anyInt());
+
+    OneShotResult result = new OneShotResult();
+    ArrayList<Object> args = new ArrayList<>(Arrays.asList(fixture.actionId, "Flutter!", false));
+    fixture.processTextChannel.parsingMethodHandler.onMethodCall(
+        new MethodCall("ProcessText.processTextAction", args), result);
+    ShadowLooper.runUiThreadTasks();
+
+    assertNotNull(capturedRequestCode.get());
+    assertEquals(1, result.successCount);
+    assertEquals(0, result.errorCount);
+    assertNull(result.successValue);
+  }
+
+  @Test
+  public void ordinaryCancellationOfLaunchedActivityReturnsNull() {
+    TestFixture fixture = createChannelFixture("Action1");
+    AtomicReference<Integer> capturedRequestCode = new AtomicReference<>();
+    doAnswer(
+            invocation -> {
+              capturedRequestCode.set(invocation.getArgument(1));
+              return null;
+            })
+        .when(fixture.mockActivity)
+        .startActivityForResult(any(Intent.class), anyInt());
+
+    OneShotResult result = new OneShotResult();
+    ArrayList<Object> args = new ArrayList<>(Arrays.asList(fixture.actionId, "Flutter!", false));
+    fixture.processTextChannel.parsingMethodHandler.onMethodCall(
+        new MethodCall("ProcessText.processTextAction", args), result);
+    ShadowLooper.runUiThreadTasks();
+
+    assertNotNull(capturedRequestCode.get());
+    assertEquals(0, result.errorCount);
+    assertEquals(0, result.successCount);
+
+    boolean handled =
+        fixture.processTextPlugin.onActivityResult(
+            capturedRequestCode.get(), Activity.RESULT_CANCELED, null);
+    assertTrue(handled);
+    assertEquals(1, result.successCount);
+    assertEquals(0, result.errorCount);
+    assertNull(result.successValue);
+  }
+
+  @Test
+  public void successfulTransformOfLaunchedActivityReturnsProcessedText() {
+    TestFixture fixture = createChannelFixture("Action1");
+    AtomicReference<Integer> capturedRequestCode = new AtomicReference<>();
+    doAnswer(
+            invocation -> {
+              capturedRequestCode.set(invocation.getArgument(1));
+              return null;
+            })
+        .when(fixture.mockActivity)
+        .startActivityForResult(any(Intent.class), anyInt());
+
+    OneShotResult result = new OneShotResult();
+    ArrayList<Object> args = new ArrayList<>(Arrays.asList(fixture.actionId, "Flutter!", false));
+    fixture.processTextChannel.parsingMethodHandler.onMethodCall(
+        new MethodCall("ProcessText.processTextAction", args), result);
+    ShadowLooper.runUiThreadTasks();
+
+    assertNotNull(capturedRequestCode.get());
+    Intent data = new Intent();
+    data.putExtra(Intent.EXTRA_PROCESS_TEXT, "Flutter!!!");
+
+    boolean handled =
+        fixture.processTextPlugin.onActivityResult(
+            capturedRequestCode.get(), Activity.RESULT_OK, data);
+    assertTrue(handled);
+    assertEquals(1, result.successCount);
+    assertEquals(0, result.errorCount);
+    assertEquals("Flutter!!!", result.successValue);
+  }
+
+  private TestFixture createChannelFixture(String actionLabel) {
+    DartExecutor mockDartExecutor = mock(DartExecutor.class);
+    BinaryMessenger mockBinaryMessenger = mock(BinaryMessenger.class);
+    when(mockDartExecutor.getBinaryMessenger()).thenReturn(mockBinaryMessenger);
+    doReturn(null).when(mockBinaryMessenger).makeBackgroundTaskQueue();
+
+    PackageManager mockPackageManager = mock(PackageManager.class);
+    ResolveInfo action = createFakeResolveInfo(actionLabel, mockPackageManager);
+    List<ResolveInfo> infos = Collections.singletonList(action);
+    when(mockPackageManager.queryIntentActivities(
+            any(Intent.class), any(PackageManager.ResolveInfoFlags.class)))
+        .thenReturn(infos);
+
+    ProcessTextChannel processTextChannel =
+        new ProcessTextChannel(mockDartExecutor, mockPackageManager);
+    ProcessTextPlugin processTextPlugin = new ProcessTextPlugin(processTextChannel);
+
+    OneShotResult queryResult = new OneShotResult();
+    processTextChannel.parsingMethodHandler.onMethodCall(
+        new MethodCall("ProcessText.queryTextActions", null), queryResult);
+    assertEquals(1, queryResult.successCount);
+    assertEquals(0, queryResult.errorCount);
+
+    ActivityPluginBinding mockActivityBinding = mock(ActivityPluginBinding.class);
+    Activity mockActivity = mock(Activity.class);
+    when(mockActivityBinding.getActivity()).thenReturn(mockActivity);
+    processTextPlugin.onAttachedToActivity(mockActivityBinding);
+
+    return new TestFixture(
+        "mockActivityName." + actionLabel, mockActivity, processTextChannel, processTextPlugin);
+  }
+
+  private static final class TestFixture {
+    final String actionId;
+    final Activity mockActivity;
+    final ProcessTextChannel processTextChannel;
+    final ProcessTextPlugin processTextPlugin;
+
+    TestFixture(
+        String actionId,
+        Activity mockActivity,
+        ProcessTextChannel processTextChannel,
+        ProcessTextPlugin processTextPlugin) {
+      this.actionId = actionId;
+      this.mockActivity = mockActivity;
+      this.processTextChannel = processTextChannel;
+      this.processTextPlugin = processTextPlugin;
+    }
+  }
+
+  /**
+   * One-shot {@link MethodChannel.Result} matching {@code DartMessenger.Reply}'s single-reply
+   * contract: a second reply throws {@code IllegalStateException("Reply already submitted")}.
+   */
+  private static final class OneShotResult implements MethodChannel.Result {
+    private final AtomicBoolean replied = new AtomicBoolean(false);
+    int successCount = 0;
+    int errorCount = 0;
+    @Nullable Object successValue;
+    @Nullable String errorCode;
+    @Nullable String errorMessage;
+
+    private void claimReply() {
+      if (replied.getAndSet(true)) {
+        throw new IllegalStateException("Reply already submitted");
+      }
+    }
+
+    @Override
+    public void success(@Nullable Object result) {
+      claimReply();
+      successCount++;
+      successValue = result;
+    }
+
+    @Override
+    public void error(
+        @NonNull String errorCode, @Nullable String errorMessage, @Nullable Object errorDetails) {
+      claimReply();
+      errorCount++;
+      this.errorCode = errorCode;
+      this.errorMessage = errorMessage;
+    }
+
+    @Override
+    public void notImplemented() {
+      claimReply();
+    }
   }
 
   private ResolveInfo createFakeResolveInfo(String label, PackageManager mockPackageManager) {

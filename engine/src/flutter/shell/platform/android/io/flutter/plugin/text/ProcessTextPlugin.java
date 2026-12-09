@@ -91,13 +91,11 @@ public class ProcessTextPlugin
 
     mainThreadHandler.post(
         () -> {
-          if (activityBinding == null) {
+          final ActivityPluginBinding binding = activityBinding;
+          if (binding == null) {
             result.error("error", "Plugin not bound to an Activity", null);
             return;
           }
-
-          final Integer requestCode = result.hashCode();
-          requestsByCode.put(requestCode, result);
 
           Intent intent = new Intent();
           intent.setClassName(info.activityInfo.packageName, info.activityInfo.name);
@@ -106,9 +104,18 @@ public class ProcessTextPlugin
           intent.putExtra(Intent.EXTRA_PROCESS_TEXT, text);
           intent.putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, readOnly);
 
+          final Integer requestCode = result.hashCode();
+          requestsByCode.put(requestCode, result);
+
           // Start the text processing activity. When the activity completes, the
           // onActivityResult callback is called.
-          activityBinding.getActivity().startActivityForResult(intent, requestCode);
+          try {
+            binding.getActivity().startActivityForResult(intent, requestCode);
+          } catch (RuntimeException exception) {
+            if (requestsByCode.remove(requestCode, result)) {
+              result.error("error", exception.getMessage(), null);
+            }
+          }
         });
   }
 
