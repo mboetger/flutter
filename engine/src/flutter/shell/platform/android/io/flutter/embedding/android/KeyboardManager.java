@@ -225,8 +225,16 @@ public class KeyboardManager
 
     if (responders.length > 0) {
       final PerEventCallbackBuilder callbackBuilder = new PerEventCallbackBuilder(keyEvent);
-      for (final Responder primaryResponder : responders) {
-        primaryResponder.handleEvent(keyEvent, callbackBuilder.buildCallback());
+      try {
+        for (final Responder primaryResponder : responders) {
+          primaryResponder.handleEvent(keyEvent, callbackBuilder.buildCallback());
+        }
+      } finally {
+        for (final Responder primaryResponder : responders) {
+          if (primaryResponder instanceof KeyEmbedderResponder) {
+            ((KeyEmbedderResponder) primaryResponder).flushDeferredPostSynchronizeEvents();
+          }
+        }
       }
     } else {
       onUnhandled(keyEvent);

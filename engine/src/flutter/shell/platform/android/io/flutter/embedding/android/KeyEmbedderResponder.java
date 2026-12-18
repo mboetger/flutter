@@ -5,6 +5,7 @@
 package io.flutter.embedding.android;
 
 import android.view.InputDevice;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -55,6 +56,11 @@ public class KeyEmbedderResponder implements KeyboardManager.Responder {
   @NonNull
   private final KeyboardManager.CharacterCombiner characterCombiner =
       new KeyboardManager.CharacterCombiner();
+
+  // Synthesized modifier releases for virtual keyboard events that must be dispatched after all
+  // KeyboardManager responders (including KeyChannelResponder) have sent the main event, so the
+  // framework processes shortcuts for the main event while the modifier is still pressed.
+  @NonNull private final ArrayList<Runnable> deferredPostSynchronizeEvents = new ArrayList<>();
 
   public KeyEmbedderResponder(BinaryMessenger messenger) {
     this.messenger = messenger;
@@ -152,12 +158,15 @@ public class KeyEmbedderResponder implements KeyboardManager.Responder {
     final boolean[] nowStates = new boolean[goal.keys.length];
     final Boolean[] preEventStates = new Boolean[goal.keys.length];
     boolean postEventAnyPressed = false;
+    boolean isEventModifierKey = false;
+    final boolean isVirtualKeyboard = event.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD;
     // 1. Find the current states of all keys.
     // 2. Derive the pre-event state of the event key (if applicable.)
     for (int keyIdx = 0; keyIdx < goal.keys.length; keyIdx += 1) {
       final KeyboardMap.KeyPair key = goal.keys[keyIdx];
       nowStates[keyIdx] = pressingRecords.containsKey(key.physicalKey);
       if (key.logicalKey == eventLogicalKey) {
+        isEventModifierKey = true;
         switch (getEventType(event)) {
           case kDown:
             preEventStates[keyIdx] = false;
@@ -190,31 +199,32 @@ public class KeyEmbedderResponder implements KeyboardManager.Responder {
             break;
         }
       } else {
-        postEventAnyPressed = postEventAnyPressed || nowStates[keyIdx];
+        postEventAnyPressed =
+            postEventAnyPressed
+                || nowStates[keyIdx]
+                || (isVirtualKeyboard && pressingRecords.containsValue(key.logicalKey));
       }
     }
-
-    // Virtual keyboards (like Gboard) often keep meta bits active without sending
-    // corresponding physical key events. For these, we trust the meta state
-    // and skip synthesizing physical modifier keys to avoid "stuck" modifiers.
-    boolean isVirtualKeyboard =
-        event.getDeviceId() == android.view.KeyCharacterMap.VIRTUAL_KEYBOARD;
 
     // Fill the rest of the pre-event states to match the true state.
     if (truePressed) {
       // It is required that at least one key is pressed.
+      // Virtual keyboards (like Gboard) can send a modifier key UP event (e.g., ShiftLeft UP)
+      // while keeping its meta bit active (e.g., Shift lock). Skip synthesizing a sibling
+      // modifier key (e.g., ShiftRight) for virtual modifier key events to avoid stuck modifiers.
+      final boolean skipSynthesisForVirtualModifier = isVirtualKeyboard && isEventModifierKey;
       for (int keyIdx = 0; keyIdx < goal.keys.length; keyIdx += 1) {
         if (preEventStates[keyIdx] != null) {
           continue;
         }
-        if (postEventAnyPressed || isVirtualKeyboard) {
+        if (postEventAnyPressed || skipSynthesisForVirtualModifier) {
           preEventStates[keyIdx] = nowStates[keyIdx];
         } else {
           preEventStates[keyIdx] = true;
           postEventAnyPressed = true;
         }
       }
-      if (!postEventAnyPressed && !isVirtualKeyboard) {
+      if (!postEventAnyPressed && !skipSynthesisForVirtualModifier) {
         preEventStates[0] = true;
       }
     } else {
@@ -232,6 +242,15 @@ public class KeyEmbedderResponder implements KeyboardManager.Responder {
         final KeyboardMap.KeyPair key = goal.keys[keyIdx];
         synthesizeEvent(
             preEventStates[keyIdx], key.logicalKey, key.physicalKey, event.getEventTime());
+        // Virtual keyboards attach meta state to individual events without reliably sending
+        // follow-up key events when the meta state clears. Defer releasing the synthesized
+        // modifier until after all KeyboardManager responders (including KeyChannelResponder)
+        // have dispatched the main event, so KeyEventManager dispatches the main KeyMessage to
+        // Shortcuts while the modifier is still pressed, then immediately clears it afterward.
+        if (isVirtualKeyboard && preEventStates[keyIdx]) {
+          deferredPostSynchronizeEvents.add(
+              () -> synthesizeEvent(false, key.logicalKey, key.physicalKey, event.getEventTime()));
+        }
       }
     }
   }
@@ -282,105 +301,108 @@ public class KeyEmbedderResponder implements KeyboardManager.Responder {
     final Long logicalKey = getLogicalKey(event);
 
     final ArrayList<Runnable> postSynchronizeEvents = new ArrayList<>();
-    for (final PressingGoal goal : KeyboardMap.pressingGoals) {
-      synchronizePressingKey(
-          goal,
-          (event.getMetaState() & goal.mask) != 0,
-          logicalKey,
-          physicalKey,
-          event,
-          postSynchronizeEvents);
-    }
+    try {
+      for (final PressingGoal goal : KeyboardMap.pressingGoals) {
+        synchronizePressingKey(
+            goal,
+            (event.getMetaState() & goal.mask) != 0,
+            logicalKey,
+            physicalKey,
+            event,
+            postSynchronizeEvents);
+      }
 
-    for (final TogglingGoal goal : togglingGoals.values()) {
-      synchronizeTogglingKey(goal, (event.getMetaState() & goal.mask) != 0, logicalKey, event);
-    }
+      for (final TogglingGoal goal : togglingGoals.values()) {
+        synchronizeTogglingKey(goal, (event.getMetaState() & goal.mask) != 0, logicalKey, event);
+      }
 
-    boolean isDownEvent;
-    switch (event.getAction()) {
-      case KeyEvent.ACTION_DOWN:
-        isDownEvent = true;
-        break;
-      case KeyEvent.ACTION_UP:
-        isDownEvent = false;
-        break;
-      default:
-        return false;
-    }
+      boolean isDownEvent;
+      switch (event.getAction()) {
+        case KeyEvent.ACTION_DOWN:
+          isDownEvent = true;
+          break;
+        case KeyEvent.ACTION_UP:
+          isDownEvent = false;
+          break;
+        default:
+          return false;
+      }
 
-    KeyData.Type type;
-    String character = null;
-    final Long lastLogicalRecord = pressingRecords.get(physicalKey);
-    if (isDownEvent) {
-      if (lastLogicalRecord == null) {
-        type = KeyData.Type.kDown;
-      } else {
-        // A key has been pressed that has the exact physical key as a currently
-        // pressed one.
-        if (event.getRepeatCount() > 0) {
-          type = KeyData.Type.kRepeat;
-        } else {
-          synthesizeEvent(false, lastLogicalRecord, physicalKey, event.getEventTime());
+      KeyData.Type type;
+      String character = null;
+      final Long lastLogicalRecord = pressingRecords.get(physicalKey);
+      if (isDownEvent) {
+        if (lastLogicalRecord == null) {
           type = KeyData.Type.kDown;
+        } else {
+          // A key has been pressed that has the exact physical key as a currently
+          // pressed one.
+          if (event.getRepeatCount() > 0) {
+            type = KeyData.Type.kRepeat;
+          } else {
+            synthesizeEvent(false, lastLogicalRecord, physicalKey, event.getEventTime());
+            type = KeyData.Type.kDown;
+          }
+        }
+        final char complexChar =
+            characterCombiner.applyCombiningCharacterToBaseCharacter(event.getUnicodeChar());
+        if (complexChar != 0) {
+          character = "" + complexChar;
+        }
+      } else { // isDownEvent is false
+        if (lastLogicalRecord == null) {
+          // Ignore abrupt up events.
+          return false;
+        } else {
+          type = KeyData.Type.kUp;
         }
       }
-      final char complexChar =
-          characterCombiner.applyCombiningCharacterToBaseCharacter(event.getUnicodeChar());
-      if (complexChar != 0) {
-        character = "" + complexChar;
+
+      if (type != KeyData.Type.kRepeat) {
+        updatePressingState(physicalKey, isDownEvent ? logicalKey : null);
       }
-    } else { // isDownEvent is false
-      if (lastLogicalRecord == null) {
-        // Ignore abrupt up events.
-        return false;
-      } else {
-        type = KeyData.Type.kUp;
+      if (type == KeyData.Type.kDown) {
+        final TogglingGoal maybeTogglingGoal = togglingGoals.get(logicalKey);
+        if (maybeTogglingGoal != null) {
+          maybeTogglingGoal.enabled = !maybeTogglingGoal.enabled;
+        }
+      }
+
+      final KeyData output = new KeyData();
+
+      switch (event.getSource()) {
+        default:
+        case InputDevice.SOURCE_KEYBOARD:
+          output.deviceType = KeyData.DeviceType.kKeyboard;
+          break;
+        case InputDevice.SOURCE_DPAD:
+          output.deviceType = KeyData.DeviceType.kDirectionalPad;
+          break;
+        case InputDevice.SOURCE_GAMEPAD:
+          output.deviceType = KeyData.DeviceType.kGamepad;
+          break;
+        case InputDevice.SOURCE_JOYSTICK:
+          output.deviceType = KeyData.DeviceType.kJoystick;
+          break;
+        case InputDevice.SOURCE_HDMI:
+          output.deviceType = KeyData.DeviceType.kHdmi;
+          break;
+      }
+
+      output.timestamp = event.getEventTime();
+      output.type = type;
+      output.logicalKey = logicalKey;
+      output.physicalKey = physicalKey;
+      output.character = character;
+      output.synthesized = false;
+
+      sendKeyEvent(output, onKeyEventHandledCallback);
+      return true;
+    } finally {
+      for (final Runnable postSyncEvent : postSynchronizeEvents) {
+        postSyncEvent.run();
       }
     }
-
-    if (type != KeyData.Type.kRepeat) {
-      updatePressingState(physicalKey, isDownEvent ? logicalKey : null);
-    }
-    if (type == KeyData.Type.kDown) {
-      final TogglingGoal maybeTogglingGoal = togglingGoals.get(logicalKey);
-      if (maybeTogglingGoal != null) {
-        maybeTogglingGoal.enabled = !maybeTogglingGoal.enabled;
-      }
-    }
-
-    final KeyData output = new KeyData();
-
-    switch (event.getSource()) {
-      default:
-      case InputDevice.SOURCE_KEYBOARD:
-        output.deviceType = KeyData.DeviceType.kKeyboard;
-        break;
-      case InputDevice.SOURCE_DPAD:
-        output.deviceType = KeyData.DeviceType.kDirectionalPad;
-        break;
-      case InputDevice.SOURCE_GAMEPAD:
-        output.deviceType = KeyData.DeviceType.kGamepad;
-        break;
-      case InputDevice.SOURCE_JOYSTICK:
-        output.deviceType = KeyData.DeviceType.kJoystick;
-        break;
-      case InputDevice.SOURCE_HDMI:
-        output.deviceType = KeyData.DeviceType.kHdmi;
-        break;
-    }
-
-    output.timestamp = event.getEventTime();
-    output.type = type;
-    output.logicalKey = logicalKey;
-    output.physicalKey = physicalKey;
-    output.character = character;
-    output.synthesized = false;
-
-    sendKeyEvent(output, onKeyEventHandledCallback);
-    for (final Runnable postSyncEvent : postSynchronizeEvents) {
-      postSyncEvent.run();
-    }
-    return true;
   }
 
   private void synthesizeEvent(boolean isDown, Long logicalKey, Long physicalKey, long timestamp) {
@@ -434,10 +456,27 @@ public class KeyEmbedderResponder implements KeyboardManager.Responder {
   @Override
   public void handleEvent(
       @NonNull KeyEvent event, @NonNull OnKeyEventHandledCallback onKeyEventHandledCallback) {
+    flushDeferredPostSynchronizeEvents();
     final boolean sentAny = handleEventImpl(event, onKeyEventHandledCallback);
     if (!sentAny) {
       synthesizeEvent(true, 0L, 0L, 0L);
       onKeyEventHandledCallback.onKeyEventHandled(true);
+    }
+  }
+
+  /**
+   * Dispatches any deferred post-synchronize events (such as releasing modifiers transiently
+   * synthesized for virtual keyboard events). Called by {@link KeyboardManager} after all
+   * responders have processed the current {@link KeyEvent}.
+   */
+  void flushDeferredPostSynchronizeEvents() {
+    if (deferredPostSynchronizeEvents.isEmpty()) {
+      return;
+    }
+    final ArrayList<Runnable> pending = new ArrayList<>(deferredPostSynchronizeEvents);
+    deferredPostSynchronizeEvents.clear();
+    for (final Runnable event : pending) {
+      event.run();
     }
   }
 

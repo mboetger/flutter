@@ -32,6 +32,7 @@ import io.flutter.plugin.common.JSONMessageCodec;
 import io.flutter.util.FakeKeyEvent;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
@@ -877,11 +878,18 @@ public class KeyboardManagerTest {
                 KeyCharacterMap.VIRTUAL_KEYBOARD,
                 0)));
 
-    // Verify that it does NOT synthesize SHIFT_LEFT DOWN or SHIFT_RIGHT DOWN.
-    // It should only send Backspace DOWN.
+    // Verify that SHIFT_LEFT is synthesized transiently for Backspace DOWN and immediately
+    // released so Shift does not stay stuck in HardwareKeyboard.
     verifyEmbedderEvents(
         calls,
         new KeyData[] {
+          buildKeyData(
+              Type.kDown,
+              PHYSICAL_SHIFT_LEFT,
+              LOGICAL_SHIFT_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
           buildKeyData(
               Type.kDown,
               virtualBackspacePhysicalKey,
@@ -889,7 +897,659 @@ public class KeyboardManagerTest {
               null,
               false,
               DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp, PHYSICAL_SHIFT_LEFT, LOGICAL_SHIFT_LEFT, null, true, DeviceType.kKeyboard),
         });
+    assertEquals(
+        Collections.singletonMap(virtualBackspacePhysicalKey, LOGICAL_BACKSPACE),
+        tester.keyboardManager.getKeyboardState());
+    calls.clear();
+  }
+
+  // Regression test for https://github.com/flutter/flutter/issues/198970
+  @Test
+  public void virtualKeyboardCtrlShortcutSynthesizesControlModifier() {
+    final KeyboardTester tester = new KeyboardTester();
+    final ArrayList<CallRecord> calls = new ArrayList<>();
+
+    tester.recordEmbedderCallsTo(calls);
+    tester.respondToTextInputWith(true); // Suppress redispatching
+
+    final long virtualKeyAPhysicalKey = KEYCODE_A | KeyboardMap.kAndroidPlane;
+
+    // Simulate an IME sending Ctrl+A via InputConnection.sendKeyEvent with
+    // KeyEvent(now, now, ACTION_DOWN, KEYCODE_A, 0, META_CTRL_ON), which sets
+    // deviceId = KeyCharacterMap.VIRTUAL_KEYBOARD and scanCode = 0.
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_DOWN,
+                0,
+                KEYCODE_A,
+                0,
+                '\0',
+                META_CTRL_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+
+    // ControlLeft DOWN must be synthesized before Key A DOWN so the framework
+    // sees isControlPressed == true when handling the shortcut, and then
+    // released immediately afterward so Control does not stay stuck.
+    verifyEmbedderEvents(
+        calls,
+        new KeyData[] {
+          buildKeyData(
+              Type.kDown,
+              PHYSICAL_CONTROL_LEFT,
+              LOGICAL_CONTROL_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kDown, virtualKeyAPhysicalKey, LOGICAL_KEY_A, null, false, DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp,
+              PHYSICAL_CONTROL_LEFT,
+              LOGICAL_CONTROL_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+        });
+    assertEquals(
+        Collections.singletonMap(virtualKeyAPhysicalKey, LOGICAL_KEY_A),
+        tester.keyboardManager.getKeyboardState());
+    calls.clear();
+
+    // Simulate the matching ACTION_UP sent by the IME with META_CTRL_ON.
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_UP,
+                0,
+                KEYCODE_A,
+                0,
+                '\0',
+                META_CTRL_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    verifyEmbedderEvents(
+        calls,
+        new KeyData[] {
+          buildKeyData(
+              Type.kDown,
+              PHYSICAL_CONTROL_LEFT,
+              LOGICAL_CONTROL_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp, virtualKeyAPhysicalKey, LOGICAL_KEY_A, null, false, DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp,
+              PHYSICAL_CONTROL_LEFT,
+              LOGICAL_CONTROL_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+        });
+    assertTrue(tester.keyboardManager.getKeyboardState().isEmpty());
+    calls.clear();
+  }
+
+  // Regression test for https://github.com/flutter/flutter/issues/198970
+  @Test
+  public void virtualKeyboardAltShortcutSynthesizesAltModifier() {
+    final KeyboardTester tester = new KeyboardTester();
+    final ArrayList<CallRecord> calls = new ArrayList<>();
+
+    tester.recordEmbedderCallsTo(calls);
+    tester.respondToTextInputWith(true); // Suppress redispatching
+
+    final long virtualArrowLeftPhysicalKey = KEYCODE_DPAD_LEFT | KeyboardMap.kAndroidPlane;
+
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_DOWN,
+                0,
+                KEYCODE_DPAD_LEFT,
+                0,
+                '\0',
+                META_ALT_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+
+    verifyEmbedderEvents(
+        calls,
+        new KeyData[] {
+          buildKeyData(
+              Type.kDown, PHYSICAL_ALT_LEFT, LOGICAL_ALT_LEFT, null, true, DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kDown,
+              virtualArrowLeftPhysicalKey,
+              LOGICAL_ARROW_LEFT,
+              null,
+              false,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp, PHYSICAL_ALT_LEFT, LOGICAL_ALT_LEFT, null, true, DeviceType.kKeyboard),
+        });
+    assertEquals(
+        Collections.singletonMap(virtualArrowLeftPhysicalKey, LOGICAL_ARROW_LEFT),
+        tester.keyboardManager.getKeyboardState());
+    calls.clear();
+
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_UP,
+                0,
+                KEYCODE_DPAD_LEFT,
+                0,
+                '\0',
+                META_ALT_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    verifyEmbedderEvents(
+        calls,
+        new KeyData[] {
+          buildKeyData(
+              Type.kDown, PHYSICAL_ALT_LEFT, LOGICAL_ALT_LEFT, null, true, DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp,
+              virtualArrowLeftPhysicalKey,
+              LOGICAL_ARROW_LEFT,
+              null,
+              false,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp, PHYSICAL_ALT_LEFT, LOGICAL_ALT_LEFT, null, true, DeviceType.kKeyboard),
+        });
+    assertTrue(tester.keyboardManager.getKeyboardState().isEmpty());
+    calls.clear();
+  }
+
+  // Regression test for https://github.com/flutter/flutter/issues/198970 and
+  // https://github.com/flutter/flutter/issues/185849
+  @Test
+  public void virtualKeyboardShiftArrowSynthesizesShiftModifier() {
+    final KeyboardTester tester = new KeyboardTester();
+    final ArrayList<CallRecord> calls = new ArrayList<>();
+
+    tester.recordEmbedderCallsTo(calls);
+    tester.respondToTextInputWith(true); // Suppress redispatching
+
+    final long virtualArrowRightPhysicalKey = KEYCODE_DPAD_RIGHT | KeyboardMap.kAndroidPlane;
+
+    // Simulate Gboard "select" mode sending Shift + ArrowRight via VIRTUAL_KEYBOARD.
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_DOWN,
+                0,
+                KEYCODE_DPAD_RIGHT,
+                0,
+                '\0',
+                META_SHIFT_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+
+    verifyEmbedderEvents(
+        calls,
+        new KeyData[] {
+          buildKeyData(
+              Type.kDown,
+              PHYSICAL_SHIFT_LEFT,
+              LOGICAL_SHIFT_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kDown,
+              virtualArrowRightPhysicalKey,
+              LOGICAL_ARROW_RIGHT,
+              null,
+              false,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp, PHYSICAL_SHIFT_LEFT, LOGICAL_SHIFT_LEFT, null, true, DeviceType.kKeyboard),
+        });
+    assertEquals(
+        Collections.singletonMap(virtualArrowRightPhysicalKey, LOGICAL_ARROW_RIGHT),
+        tester.keyboardManager.getKeyboardState());
+    calls.clear();
+
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_UP,
+                0,
+                KEYCODE_DPAD_RIGHT,
+                0,
+                '\0',
+                META_SHIFT_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    verifyEmbedderEvents(
+        calls,
+        new KeyData[] {
+          buildKeyData(
+              Type.kDown,
+              PHYSICAL_SHIFT_LEFT,
+              LOGICAL_SHIFT_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp,
+              virtualArrowRightPhysicalKey,
+              LOGICAL_ARROW_RIGHT,
+              null,
+              false,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp, PHYSICAL_SHIFT_LEFT, LOGICAL_SHIFT_LEFT, null, true, DeviceType.kKeyboard),
+        });
+    assertTrue(tester.keyboardManager.getKeyboardState().isEmpty());
+    calls.clear();
+  }
+
+  @Test
+  public void virtualKeyboardMultipleModifiersSynthesizedAndReleased() {
+    final KeyboardTester tester = new KeyboardTester();
+    final ArrayList<CallRecord> calls = new ArrayList<>();
+
+    tester.recordEmbedderCallsTo(calls);
+    tester.respondToTextInputWith(true);
+
+    final long virtualKeyZPhysicalKey = KEYCODE_Z | KeyboardMap.kAndroidPlane;
+
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_DOWN,
+                0,
+                KEYCODE_Z,
+                0,
+                '\0',
+                META_CTRL_ON | META_SHIFT_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    verifyEmbedderEvents(
+        calls,
+        new KeyData[] {
+          buildKeyData(
+              Type.kDown,
+              PHYSICAL_CONTROL_LEFT,
+              LOGICAL_CONTROL_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kDown,
+              PHYSICAL_SHIFT_LEFT,
+              LOGICAL_SHIFT_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kDown, virtualKeyZPhysicalKey, LOGICAL_KEY_Z, null, false, DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp,
+              PHYSICAL_CONTROL_LEFT,
+              LOGICAL_CONTROL_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp, PHYSICAL_SHIFT_LEFT, LOGICAL_SHIFT_LEFT, null, true, DeviceType.kKeyboard),
+        });
+    assertEquals(
+        Collections.singletonMap(virtualKeyZPhysicalKey, LOGICAL_KEY_Z),
+        tester.keyboardManager.getKeyboardState());
+    calls.clear();
+
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_UP,
+                0,
+                KEYCODE_Z,
+                0,
+                '\0',
+                META_CTRL_ON | META_SHIFT_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    assertTrue(tester.keyboardManager.getKeyboardState().isEmpty());
+    calls.clear();
+  }
+
+  @Test
+  public void virtualKeyboardConsecutiveShortcutsDoNotLeakModifiers() {
+    final KeyboardTester tester = new KeyboardTester();
+    final ArrayList<CallRecord> calls = new ArrayList<>();
+
+    tester.recordEmbedderCallsTo(calls);
+    tester.respondToTextInputWith(true);
+
+    final long virtualKeyAPhysicalKey = KEYCODE_A | KeyboardMap.kAndroidPlane;
+    final long virtualKeyCPhysicalKey = KEYCODE_C | KeyboardMap.kAndroidPlane;
+
+    // Ctrl+A
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_DOWN,
+                0,
+                KEYCODE_A,
+                0,
+                '\0',
+                META_CTRL_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    assertEquals(
+        Collections.singletonMap(virtualKeyAPhysicalKey, LOGICAL_KEY_A),
+        tester.keyboardManager.getKeyboardState());
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_UP,
+                0,
+                KEYCODE_A,
+                0,
+                '\0',
+                META_CTRL_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    assertTrue(tester.keyboardManager.getKeyboardState().isEmpty());
+    calls.clear();
+
+    // Ctrl+C immediately afterward
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_DOWN,
+                0,
+                KEYCODE_C,
+                0,
+                '\0',
+                META_CTRL_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    verifyEmbedderEvents(
+        calls,
+        new KeyData[] {
+          buildKeyData(
+              Type.kDown,
+              PHYSICAL_CONTROL_LEFT,
+              LOGICAL_CONTROL_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kDown, virtualKeyCPhysicalKey, LOGICAL_KEY_C, null, false, DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp,
+              PHYSICAL_CONTROL_LEFT,
+              LOGICAL_CONTROL_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+        });
+    assertEquals(
+        Collections.singletonMap(virtualKeyCPhysicalKey, LOGICAL_KEY_C),
+        tester.keyboardManager.getKeyboardState());
+    calls.clear();
+
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_UP,
+                0,
+                KEYCODE_C,
+                0,
+                '\0',
+                META_CTRL_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    assertTrue(tester.keyboardManager.getKeyboardState().isEmpty());
+    calls.clear();
+  }
+
+  @Test
+  public void virtualKeyboardAbruptUpDoesNotLeakSynthesizedModifier() {
+    final KeyboardTester tester = new KeyboardTester();
+    final ArrayList<CallRecord> calls = new ArrayList<>();
+
+    tester.recordEmbedderCallsTo(calls);
+    tester.respondToTextInputWith(true);
+
+    // Send ACTION_UP without a preceding ACTION_DOWN, with META_CTRL_ON set.
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_UP,
+                0,
+                KEYCODE_A,
+                0,
+                '\0',
+                META_CTRL_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+
+    // Any transiently synthesized ControlLeft DOWN must be released even when the abrupt UP is
+    // ignored, leaving no stuck modifiers in pressingRecords or the framework.
+    verifyEmbedderEvents(
+        calls,
+        new KeyData[] {
+          buildKeyData(
+              Type.kDown,
+              PHYSICAL_CONTROL_LEFT,
+              LOGICAL_CONTROL_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+          buildKeyData(Type.kDown, 0L, 0L, null, true, DeviceType.kKeyboard),
+          buildKeyData(
+              Type.kUp,
+              PHYSICAL_CONTROL_LEFT,
+              LOGICAL_CONTROL_LEFT,
+              null,
+              true,
+              DeviceType.kKeyboard),
+        });
+    assertTrue(tester.keyboardManager.getKeyboardState().isEmpty());
+    calls.clear();
+  }
+
+  @Test
+  public void virtualKeyboardEventPreservesHeldPhysicalModifier() {
+    final KeyboardTester tester = new KeyboardTester();
+    final ArrayList<CallRecord> calls = new ArrayList<>();
+
+    tester.recordEmbedderCallsTo(calls);
+    tester.respondToTextInputWith(true);
+
+    final int SHIFT_LEFT_ON = META_SHIFT_LEFT_ON | META_SHIFT_ON;
+    final long virtualArrowRightPhysicalKey = KEYCODE_DPAD_RIGHT | KeyboardMap.kAndroidPlane;
+
+    // Physical ShiftLeft DOWN (deviceId = 0, real scanCode).
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_DOWN, SCAN_SHIFT_LEFT, KEYCODE_SHIFT_LEFT, 0, '\0', SHIFT_LEFT_ON)));
+    calls.clear();
+
+    // Virtual ArrowRight DOWN with META_SHIFT_ON while physical ShiftLeft is held.
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_DOWN,
+                0,
+                KEYCODE_DPAD_RIGHT,
+                0,
+                '\0',
+                META_SHIFT_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+
+    // Must NOT synthesize a redundant ShiftLeft DOWN or prematurely release physical ShiftLeft.
+    verifyEmbedderEvents(
+        calls,
+        new KeyData[] {
+          buildKeyData(
+              Type.kDown,
+              virtualArrowRightPhysicalKey,
+              LOGICAL_ARROW_RIGHT,
+              null,
+              false,
+              DeviceType.kKeyboard),
+        });
+    assertTrue(tester.keyboardManager.getKeyboardState().containsKey(PHYSICAL_SHIFT_LEFT));
+    calls.clear();
+  }
+
+  @Test
+  public void virtualKeyboardEventSkipsRedundantSynthesisWhenVirtualModifierHeld() {
+    final KeyboardTester tester = new KeyboardTester();
+    final ArrayList<CallRecord> calls = new ArrayList<>();
+
+    tester.recordEmbedderCallsTo(calls);
+    tester.respondToTextInputWith(true);
+
+    final long virtualShiftLeftPhysicalKey = KEYCODE_SHIFT_LEFT | KeyboardMap.kAndroidPlane;
+    final long virtualArrowRightPhysicalKey = KEYCODE_DPAD_RIGHT | KeyboardMap.kAndroidPlane;
+
+    // Virtual ShiftLeft DOWN (scanCode = 0).
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_DOWN,
+                0,
+                KEYCODE_SHIFT_LEFT,
+                0,
+                '\0',
+                META_SHIFT_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    calls.clear();
+
+    // Virtual ArrowRight DOWN with META_SHIFT_ON while virtual ShiftLeft is held.
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_DOWN,
+                0,
+                KEYCODE_DPAD_RIGHT,
+                0,
+                '\0',
+                META_SHIFT_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+
+    // Virtual ShiftLeft is already in pressingRecords, so no redundant PHYSICAL_SHIFT_LEFT
+    // should be synthesized.
+    verifyEmbedderEvents(
+        calls,
+        new KeyData[] {
+          buildKeyData(
+              Type.kDown,
+              virtualArrowRightPhysicalKey,
+              LOGICAL_ARROW_RIGHT,
+              null,
+              false,
+              DeviceType.kKeyboard),
+        });
+    assertTrue(tester.keyboardManager.getKeyboardState().containsKey(virtualShiftLeftPhysicalKey));
+    calls.clear();
+
+    // Release ArrowRight and virtual ShiftLeft.
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_UP,
+                0,
+                KEYCODE_DPAD_RIGHT,
+                0,
+                '\0',
+                META_SHIFT_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_UP,
+                0,
+                KEYCODE_SHIFT_LEFT,
+                0,
+                '\0',
+                META_SHIFT_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+    assertTrue(tester.keyboardManager.getKeyboardState().isEmpty());
+    calls.clear();
+  }
+
+  @Test
+  public void virtualKeyboardModifierReleaseIsSentAfterKeyChannelEvent() {
+    // Regression guard: Flutter's KeyEventManager batches KeyData events received before the
+    // matching RawKeyEvent (KeyChannelResponder) and updates HardwareKeyboard for all of them
+    // before dispatching KeyMessage to FocusManager/Shortcuts. The transient modifier release
+    // must therefore be sent AFTER KeyChannelResponder dispatches the main event.
+    final KeyboardTester tester = new KeyboardTester();
+    final ArrayList<CallRecord> calls = new ArrayList<>();
+
+    tester.recordEmbedderCallsTo(calls);
+    tester.recordChannelCallsTo(calls);
+    tester.respondToTextInputWith(true);
+
+    final long virtualKeyAPhysicalKey = KEYCODE_A | KeyboardMap.kAndroidPlane;
+
+    assertTrue(
+        tester.keyboardManager.handleEvent(
+            new FakeKeyEvent(
+                ACTION_DOWN,
+                0,
+                KEYCODE_A,
+                0,
+                '\0',
+                META_CTRL_ON,
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
+                0)));
+
+    assertEquals(4, calls.size());
+    assertEquals(CallRecord.Kind.kEmbedder, calls.get(0).kind);
+    assertEmbedderEventEquals(
+        calls.get(0).keyData,
+        Type.kDown,
+        PHYSICAL_CONTROL_LEFT,
+        LOGICAL_CONTROL_LEFT,
+        null,
+        true,
+        DeviceType.kKeyboard);
+    assertEquals(CallRecord.Kind.kEmbedder, calls.get(1).kind);
+    assertEmbedderEventEquals(
+        calls.get(1).keyData,
+        Type.kDown,
+        virtualKeyAPhysicalKey,
+        LOGICAL_KEY_A,
+        null,
+        false,
+        DeviceType.kKeyboard);
+    assertEquals(CallRecord.Kind.kChannel, calls.get(2).kind);
+    assertChannelEventEquals(calls.get(2).channelObject, "keydown", KEYCODE_A);
+    assertEquals(CallRecord.Kind.kEmbedder, calls.get(3).kind);
+    assertEmbedderEventEquals(
+        calls.get(3).keyData,
+        Type.kUp,
+        PHYSICAL_CONTROL_LEFT,
+        LOGICAL_CONTROL_LEFT,
+        null,
+        true,
+        DeviceType.kKeyboard);
+    assertEquals(
+        Collections.singletonMap(virtualKeyAPhysicalKey, LOGICAL_KEY_A),
+        tester.keyboardManager.getKeyboardState());
     calls.clear();
   }
 
